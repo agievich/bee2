@@ -111,16 +111,17 @@ err_t rngTimerRead(void* buf, size_t* read, size_t count)
 *******************************************************************************
 */
 
-static volatile bool_t _tm_ctr_loop;		/*< счетчик запущен? */
-static volatile tm_ticks_t _tm_ctr_ticks;	/*< текущее показание */
 static volatile tm_ticks_t _tm_ctr_ticks2;	/*< предыдущее показание */
 
 #ifdef OS_WIN
 
+static LONG _tm_ctr_loop;
+static DECLSPEC_ALIGN(8) LONG64 _tm_ctr_ticks;
+
 static DWORD WINAPI tmCtrLoop(void* args)
 {
-	while (_tm_ctr_loop)
-		_tm_ctr_ticks++;
+	while (InterlockedCompareExchange(&_tm_ctr_loop, 0, 0))
+		InterlockedIncrement64(&_tm_ctr_ticks);
 	return 0;
 }
 
@@ -141,7 +142,7 @@ static void tmCtrClose()
 {
 	if (_tm_ctr_loop)
 	{
-		_tm_ctr_loop = FALSE;
+		InterlockedExchange(&_tm_ctr_loop, FALSE);
 		(void)WaitForSingleObject(_tm_ctr_tid, INFINITE);
 		(void)CloseHandle(_tm_ctr_tid);
 		_tm_ctr_ticks = _tm_ctr_ticks2 = 0;
@@ -151,10 +152,16 @@ static void tmCtrClose()
 
 #elif defined OS_UNIX
 
+#include <stdatomic.h>
+
+static _Atomic bool_t _tm_ctr_loop;
+static _Atomic tm_ticks_t _tm_ctr_ticks;
+
 static void* tmCtrLoop(void* args)
 {
-	while (_tm_ctr_loop)
-		 _tm_ctr_ticks++;
+	tm_ticks_t ticks = 0;
+	while (atomic_load_explicit(&_tm_ctr_loop, memory_order_relaxed))
+		atomic_store_explicit(&_tm_ctr_ticks, ++ticks, memory_order_relaxed);
 	return 0;
 }
 
@@ -183,6 +190,9 @@ static void tmCtrClose()
 
 #else
 
+static bool_t _tm_ctr_loop;
+static tm_ticks_t _tm_ctr_ticks;
+
 static bool_t tmCtrCreate()
 {
 	return FALSE;
@@ -202,13 +212,23 @@ static bool_t tmCtrIsValid()
 static tm_ticks_t tmCtrTicks()
 {
 	register size_t reps = SIZE_BIT_POS(20);
+	tm_ticks_t ticks;
 	ASSERT(tmCtrIsValid());
 	while (reps--)
-		if (_tm_ctr_ticks != _tm_ctr_ticks2)
+	{
+#ifdef OS_WIN
+		ticks = InterlockedCompareExchange64(&_tm_ctr_ticks, 0, 0);
+#elif defined OS_UNIX
+		ticks = atomic_load_explicit(&_tm_ctr_ticks, memory_order_relaxed);
+#else
+		ticks = _tm_ctr_ticks;
+#endif
+		if (ticks != _tm_ctr_ticks2)
 		{
 			CLEAN(reps);
-			return _tm_ctr_ticks2 = _tm_ctr_ticks;
+			return _tm_ctr_ticks2 = ticks;
 		}
+	}
 	return 0;
 }
 
